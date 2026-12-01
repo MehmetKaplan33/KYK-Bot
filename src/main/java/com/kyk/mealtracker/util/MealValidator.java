@@ -20,12 +20,14 @@ public final class MealValidator {
         for (String item : items) {
             if (item == null || item.trim().isEmpty()) continue;
 
-            String lower = item.toLowerCase().trim();
+            String lower = item.toLowerCase(java.util.Locale.forLanguageTag("tr-TR")).trim();
             if (lower.contains("@") || lower.contains("mail") ||
                 lower.contains("gönderip") || lower.contains("katkı sağla") ||
                 lower.contains("uygulamaya") || lower.contains("listesini") ||
                 lower.contains("daha hızlı") || lower.contains("girilmesine") ||
-                lower.equalsIgnoreCase("veri yok")) {
+                lower.contains("menü bulunamadı") || lower.contains("bulunamadı") ||
+                lower.contains("henüz menü") || lower.contains("güncelleniyor") ||
+                lower.equals("🍽️") || lower.equals("veri yok")) {
                 continue;
             }
 

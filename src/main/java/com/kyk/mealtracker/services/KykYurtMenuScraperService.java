@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kyk.mealtracker.entity.Meal;
 import com.kyk.mealtracker.util.CalorieHelper;
 import com.kyk.mealtracker.util.CityHelper;
-import lombok.RequiredArgsConstructor;
+import com.kyk.mealtracker.util.MealValidator;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
@@ -14,8 +14,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.YearMonth;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -23,101 +29,137 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 @Service
-@RequiredArgsConstructor
 public class KykYurtMenuScraperService {
 
     private static final Logger logger = LoggerFactory.getLogger(KykYurtMenuScraperService.class);
     private static final String BASE_URL = "https://www.kykyurtmenu.com";
-    private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 KykMealBot/2.0";
+    private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     private static final Locale TR_LOCALE = Locale.forLanguageTag("tr-TR");
+    private static final ZoneId TURKEY_ZONE = ZoneId.of("Europe/Istanbul");
 
-    // Next.js RSC script içindeki tam öğün verisi (slash ile ayrılmış tam yemek isimleri ve gerçek kaloriler burada bulunur)
-    private static final Pattern NEXT_ITEM_PATTERN = Pattern.compile(
-            "\\\\\"date\\\\\":\\\\\"(\\d{4}-\\d{2}-\\d{2})\\\\\",\\\\\"mealType\\\\\":(\\d+),\\\\\"cityId\\\\\":(\\d+)," +
-            "\\\\\"first\\\\\":\\\\\"(.*?)\\\\\",\\\\\"firstCalories\\\\\":\\\\\"(.*?)\\\\\"," +
-            "\\\\\"second\\\\\":\\\\\"(.*?)\\\\\",\\\\\"secondCalories\\\\\":\\\\\"(.*?)\\\\\"," +
-            "\\\\\"third\\\\\":\\\\\"(.*?)\\\\\",\\\\\"thirdCalories\\\\\":\\\\\"(.*?)\\\\\"," +
-            "\\\\\"fourth\\\\\":\\\\\"(.*?)\\\\\",\\\\\"fourthCalories\\\\\":\\\\\"(.*?)\\\\\"," +
-            "\\\\\"totalCalories\\\\\":(\\d+)"
-    );
+    // Next.js RSC script içindeki \"item\":{...} nesnesini yakalar (null alanlara ve alan sırasına dayanıklı)
+    private static final Pattern NEXT_ITEM_OBJ_PATTERN = Pattern.compile("\\\\\"item\\\\\":(\\{[^}]+\\})");
 
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private final HttpClient httpClient = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_2)
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .connectTimeout(Duration.ofSeconds(10))
+            .build();
 
     /**
-     * Belirtilen şehir ve ay için aylık arşiv sayfasından tüm kahvaltı ve akşam yemeklerini çeker.
-     * URL örneği: https://www.kykyurtmenu.com/adana/arsiv/kasim-2026
+     * Belirtilen şehir ve ay için kahvaltı ve akşam yemeklerini çeker.
+     * 1) Önce /arsiv/{ay}-{yil} sayfasını dener (geçmiş aylarda tek sayfada tüm ayı döner).
+     * 2) Güncel ayda /arsiv/ sayfası 404 döndüğü için doğrudan tekil gün sayfalarını (?date=YYYY-MM-DD)
+     *    HTTP/2 keep-alive üzerinden tarar ve yayınlanmamış günlere ulaştığında (ardışık 3 boş gün) erken durur.
      */
     public List<Meal> scrapeMonthlyMenu(int cityId, YearMonth yearMonth) {
         CityHelper.CityInfo cityInfo = CityHelper.getByPlate(cityId)
                 .orElseThrow(() -> new IllegalArgumentException("Geçersiz plaka kodu: " + cityId));
 
         String monthSlug = getTurkishMonthSlug(yearMonth.getMonthValue());
-        String url = String.format("%s/%s/arsiv/%s-%d", BASE_URL, cityInfo.slug(), monthSlug, yearMonth.getYear());
+        String archiveUrl = String.format("%s/%s/arsiv/%s-%d", BASE_URL, cityInfo.slug(), monthSlug, yearMonth.getYear());
 
         List<Meal> meals = new ArrayList<>();
-        logger.info("[kykyurtmenu.com] Aylık menü çekiliyor: Şehir={}, URL={}", cityInfo.name(), url);
+        logger.info("[kykyurtmenu.com] Aylık menü çekiliyor: Şehir={}, URL={}", cityInfo.name(), archiveUrl);
 
         try {
-            Document doc = Jsoup.connect(url)
-                    .userAgent(USER_AGENT)
-                    .timeout(15000)
-                    .get();
+            HttpResponse<String> resp = sendBrowserGet(archiveUrl);
+            if (resp.statusCode() == 200 && resp.body() != null && !resp.body().contains("NEXT_HTTP_ERROR_FALLBACK;404")) {
+                Document doc = Jsoup.parse(resp.body(), archiveUrl);
+                Elements dateLinks = doc.select("a[href*=?date=]");
 
-            Elements dateLinks = doc.select("a[href*=?date=]");
-            logger.info("[kykyurtmenu.com] Bulunan gün bağlantısı adedi: {}", dateLinks.size());
+                for (Element dateLink : dateLinks) {
+                    String href = dateLink.attr("href");
+                    LocalDate date = parseDateFromHref(href);
+                    if (date == null || !YearMonth.from(date).equals(yearMonth)) continue;
 
-            for (Element dateLink : dateLinks) {
-                String href = dateLink.attr("href");
-                LocalDate date = parseDateFromHref(href);
-                if (date == null) continue;
+                    Element dayCard = findParentCard(dateLink);
+                    if (dayCard == null) continue;
 
-                Element dayCard = findParentCard(dateLink);
-                if (dayCard == null) continue;
+                    Element breakfastBlock = findMealSection(dayCard, "Kahvaltı");
+                    if (breakfastBlock != null) {
+                        Meal breakfast = parseMealBlock(breakfastBlock, date, 0, cityId);
+                        if (MealValidator.isValidMeal(breakfast)) meals.add(breakfast);
+                    }
 
-                // Kahvaltı bloğu
-                Element breakfastBlock = findMealSection(dayCard, "Kahvaltı");
-                if (breakfastBlock != null) {
-                    Meal breakfast = parseMealBlock(breakfastBlock, date, 0, cityId);
-                    if (breakfast != null) meals.add(breakfast);
+                    Element dinnerBlock = findMealSection(dayCard, "Akşam");
+                    if (dinnerBlock != null) {
+                        Meal dinner = parseMealBlock(dinnerBlock, date, 1, cityId);
+                        if (MealValidator.isValidMeal(dinner)) meals.add(dinner);
+                    }
                 }
-
-                // Akşam yemeği bloğu
-                Element dinnerBlock = findMealSection(dayCard, "Akşam");
-                if (dinnerBlock != null) {
-                    Meal dinner = parseMealBlock(dinnerBlock, date, 1, cityId);
-                    if (dinner != null) meals.add(dinner);
+                if (!meals.isEmpty()) {
+                    logger.info("[kykyurtmenu.com] Arşivden çekilen toplam öğün: {} (Şehir: {})", meals.size(), cityInfo.name());
+                    return meals;
                 }
+            } else {
+                logger.info("[kykyurtmenu.com] Arşiv sayfası henüz açık değil (HTTP {}), güncel ay gün taramasına geçiliyor: {}",
+                        resp.statusCode(), cityInfo.name());
             }
-
-            logger.info("[kykyurtmenu.com] Arşivden çekilen toplam öğün: {} (Şehir: {})", meals.size(), cityInfo.name());
-
         } catch (Exception e) {
-            logger.error("[kykyurtmenu.com] Aylık menü çekme hatası (URL: {}): {}", url, e.getMessage());
+            logger.warn("[kykyurtmenu.com] Arşiv sayfası okunamadı ({}): {}", archiveUrl, e.getMessage());
         }
 
-        // Eğer arşivden hiç çekilemediyse güncel detay sayfası dene
-        if (meals.isEmpty()) {
-            logger.info("[kykyurtmenu.com] Arşiv boş veya erişilemedi, güncel detay sayfasından çekim deneniyor...");
-            scrapeDailyDetailedMeals(cityInfo, meals);
-        }
-
+        // Güncel ayda /arsiv/ 404 döndüğü için yayınlanmış günleri tekil detay uçlarından tarar
+        scrapePublishedDaysInMonth(cityInfo, yearMonth, meals);
         return meals;
     }
 
     /**
-     * Sitenin ana şehir sayfasındaki (Next.js JSON payload) zengin kalori verilerini çeker.
+     * Güncel ay içerisinde yayınlanmış günleri HTTP/2 üzerinden hızlıca tarar.
+     * Sitede veri olmayan günler ayın 1'ine fallback yaptığı için tarih doğrulamasıyla anında tespit edilir;
+     * ardışık 3 gün veri yoksa kalan günler için gereksiz istek atılmaz.
      */
-    public void scrapeDailyDetailedMeals(CityHelper.CityInfo cityInfo, List<Meal> targetList) {
-        LocalDate today = LocalDate.now();
-        Meal dinner = scrapeSingleDayMeal(cityInfo.plateCode(), today, 1);
-        if (dinner != null) targetList.add(dinner);
-        Meal breakfast = scrapeSingleDayMeal(cityInfo.plateCode(), today, 0);
-        if (breakfast != null) targetList.add(breakfast);
+    private void scrapePublishedDaysInMonth(CityHelper.CityInfo cityInfo, YearMonth yearMonth, List<Meal> targetList) {
+        LocalDate today = LocalDate.now(TURKEY_ZONE);
+        LocalDate startDate = yearMonth.atDay(1);
+
+        // Eğer içinde bulunduğumuz aydaysak ve ayın ortasındaysak dün'den itibaren ay sonuna kadar tara
+        // (Geçmiş tekil günler kullanıcı ◀️ tuşuna bastığında ensureMealsForDateAndCity ile anında çekilir)
+        if (yearMonth.equals(YearMonth.from(today)) && today.getDayOfMonth() > 2) {
+            startDate = today.minusDays(1);
+        }
+
+        LocalDate endDate = yearMonth.atEndOfMonth();
+        int consecutiveEmptyDays = 0;
+
+        for (LocalDate d = startDate; !d.isAfter(endDate); d = d.plusDays(1)) {
+            Meal bf = scrapeSingleDayMeal(cityInfo.plateCode(), d, 0);
+            Meal dn = scrapeSingleDayMeal(cityInfo.plateCode(), d, 1);
+
+            boolean foundAny = false;
+            if (MealValidator.isValidMeal(bf)) {
+                targetList.add(bf);
+                foundAny = true;
+            }
+            if (MealValidator.isValidMeal(dn)) {
+                targetList.add(dn);
+                foundAny = true;
+            }
+
+            if (foundAny) {
+                consecutiveEmptyDays = 0;
+            } else {
+                consecutiveEmptyDays++;
+                if (consecutiveEmptyDays >= 3) {
+                    break;
+                }
+            }
+
+            try {
+                Thread.sleep(80);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+
+        logger.info("[kykyurtmenu.com] Günlük tarama tamamlandı: {} için {} öğün çekildi.", cityInfo.name(), targetList.size());
     }
 
     /**
      * Belirtilen gün ve öğün için detay sayfasından TAM (kesilmemiş, "/" alternatifli ve gerçek kalorili) menüyü çeker.
-     * ÖNEMLİ: Önce Next.js RSC script içindeki tam JSON'a bakar (çünkü LD+JSON ItemList "/" karakterinden sonrasını kesmektedir).
      */
     public Meal scrapeSingleDayMeal(int cityId, LocalDate date, int mealType) {
         CityHelper.CityInfo cityInfo = CityHelper.getByPlate(cityId).orElse(null);
@@ -127,26 +169,58 @@ public class KykYurtMenuScraperService {
         String url = String.format("%s/%s/%s?date=%s", BASE_URL, cityInfo.slug(), mealSlug, date);
 
         try {
-            Document doc = Jsoup.connect(url).userAgent(USER_AGENT).timeout(10000).get();
-            // 1. Öncelik: Next.js script içindeki tam ve kesilmemiş veri (tarih doğrulamasıyla birlikte!)
-            Meal nextJsMeal = parseMealFromNextJsScript(doc.html(), date, mealType, cityId);
-            if (nextJsMeal != null) {
-                return nextJsMeal;
+            HttpResponse<String> resp = sendBrowserGet(url);
+            if (resp.statusCode() != 200 || resp.body() == null) {
+                logger.warn("[kykyurtmenu.com] HTTP {} döndü: {}", resp.statusCode(), url);
+                return null;
             }
+            return parseMealFromNextJsScript(resp.body(), date, mealType, cityId);
         } catch (Exception e) {
             logger.warn("[kykyurtmenu.com] Tekil gün detay çekilemedi ({}): {}", url, e.getMessage());
+            return null;
         }
-        return null;
     }
 
-    private Meal parseMealFromNextJsScript(String html, LocalDate expectedDate, int mealType, int cityId) {
-        Matcher m = NEXT_ITEM_PATTERN.matcher(html);
+    private HttpResponse<String> sendBrowserGet(String url) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofSeconds(12))
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+                .header("Accept-Language", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7")
+                .header("Cache-Control", "no-cache")
+                .header("Sec-Fetch-Dest", "document")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-Site", "none")
+                .header("Upgrade-Insecure-Requests", "1")
+                .GET()
+                .build();
+        return httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+    }
+
+    /**
+     * Next.js RSC payload içindeki \"item\":{...} nesnesini Jackson ile güvenli şekilde ayrıştırır.
+     */
+    Meal parseMealFromNextJsScript(String html, LocalDate expectedDate, int mealType, int cityId) {
+        if (html == null || html.isEmpty()) return null;
+
+        Matcher m = NEXT_ITEM_OBJ_PATTERN.matcher(html);
         while (m.find()) {
             try {
-                LocalDate parsedDate = LocalDate.parse(m.group(1));
-                int parsedMealType = Integer.parseInt(m.group(2));
+                String rawEscapedObj = m.group(1);
+                String jsonObjStr = rawEscapedObj
+                        .replace("\\\"", "\"")
+                        .replace("\\\\/", "/")
+                        .replace("\\/", "/");
 
-                // Sitede o gün veri yoksa 2026-11-01'e (ayın ilk gününe) fallback yapıyor; tarih eşleşmiyorsa reddet!
+                JsonNode node = objectMapper.readTree(jsonObjStr);
+                String dateText = node.path("date").asText(null);
+                if (dateText == null || dateText.isBlank()) continue;
+
+                LocalDate parsedDate = LocalDate.parse(dateText.trim());
+                int parsedMealType = node.path("mealType").asInt(-1);
+
+                // Sitede o gün veri yoksa ayın ilk gününe (örn: 2026-12-01) fallback yapıyor; tarih eşleşmiyorsa reddet!
                 if (expectedDate != null && !parsedDate.equals(expectedDate)) {
                     continue;
                 }
@@ -154,17 +228,19 @@ public class KykYurtMenuScraperService {
                     continue;
                 }
 
-                String f = fixTruncatedDishName(unescapeJson(m.group(4)));
-                String fc = unescapeJson(m.group(5));
-                String s = fixTruncatedDishName(unescapeJson(m.group(6)));
-                String sc = unescapeJson(m.group(7));
-                String t = fixTruncatedDishName(unescapeJson(m.group(8)));
-                String tc = unescapeJson(m.group(9));
-                String fo = fixTruncatedDishName(unescapeJson(m.group(10)));
-                String foc = unescapeJson(m.group(11));
-                String totalCal = m.group(12);
+                String f = fixTruncatedDishName(textOrNull(node, "first"));
+                String fc = textOrNull(node, "firstCalories");
+                String s = fixTruncatedDishName(textOrNull(node, "second"));
+                String sc = textOrNull(node, "secondCalories");
+                String t = fixTruncatedDishName(textOrNull(node, "third"));
+                String tc = textOrNull(node, "thirdCalories");
+                String fo = fixTruncatedDishName(textOrNull(node, "fourth"));
+                String foc = textOrNull(node, "fourthCalories");
 
-                return Meal.builder()
+                JsonNode totalNode = node.get("totalCalories");
+                String totalCal = (totalNode != null && !totalNode.isNull()) ? totalNode.asText() : null;
+
+                Meal built = Meal.builder()
                         .date(parsedDate)
                         .mealType(mealType)
                         .cityId(cityId)
@@ -174,19 +250,24 @@ public class KykYurtMenuScraperService {
                         .fourth(fo).fourthCalories(foc)
                         .totalCalories(totalCal)
                         .build();
+
+                if (MealValidator.isValidMeal(built)) {
+                    return built;
+                }
             } catch (Exception ignored) {}
         }
         return null;
     }
 
-    private String unescapeJson(String input) {
-        if (input == null) return null;
-        return input.replace("\\/", "/").replace("\\\"", "\"").trim();
+    private String textOrNull(JsonNode node, String field) {
+        JsonNode v = node.get(field);
+        if (v == null || v.isNull()) return null;
+        String s = v.asText().trim();
+        return s.isEmpty() ? null : s;
     }
 
     /**
      * Arşiv sayfasında "/" karakterinden bölündüğü için tek kelimede yarım kalan yemek isimlerini tamamlar.
-     * Örn: "Meyveli" -> "Meyveli / Çikolatalı Yaş Pasta", "Zeytinli" -> "Zeytinli / Peynirli Açma", "Peynirli" -> "Peynirli / Ispanaklı Börek"
      */
     public static String fixTruncatedDishName(String name) {
         if (name == null || name.isBlank()) return name;
@@ -251,7 +332,6 @@ public class KykYurtMenuScraperService {
                 .fourth(items.size() > 3 ? items.get(3) : null)
                 .build();
 
-        // Kalorileri belirle / hesapla
         int c1 = CalorieHelper.getOrEstimateCalories(meal.getFirst(), null);
         int c2 = CalorieHelper.getOrEstimateCalories(meal.getSecond(), null);
         int c3 = CalorieHelper.getOrEstimateCalories(meal.getThird(), null);
@@ -294,7 +374,7 @@ public class KykYurtMenuScraperService {
             case 10 -> "ekim";
             case 11 -> "kasim";
             case 12 -> "aralik";
-            default -> "kasim";
+            default -> "ocak";
         };
     }
 }

@@ -82,6 +82,14 @@ public class MealScheduler {
         mealSyncService.fetchMealsForAllActiveCities();
     }
 
+    // Ayın ilk 5 gününde siteler menüleri gün içine yayarak yüklediği için (08:30, 11:30, 14:30, 17:30, 20:30)
+    // sadece bugünün menüsü henüz eksik olan aktif şehirleri otomatik telafi eder
+    @Scheduled(cron = "0 30 8,11,14,17,20 1-5 * ?", zone = "Europe/Istanbul")
+    public void retryMissingCitiesInEarlyMonth() {
+        logger.info("Ay başı eksik şehir menüsü telafi kontrolü çalışıyor...");
+        mealSyncService.syncCitiesMissingTodayMenu();
+    }
+
     // Her saat başı çalışır ve o saat dilimini seçmiş kullanıcılara bildirim gönderir
     @Scheduled(cron = "0 0 * * * ?", zone = "Europe/Istanbul")
     public void dispatchHourlyCustomNotifications() {

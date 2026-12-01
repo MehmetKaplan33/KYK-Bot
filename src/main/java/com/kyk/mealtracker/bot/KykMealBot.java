@@ -670,9 +670,27 @@ public class KykMealBot extends TelegramLongPollingBot {
         }
 
         if ("sync_all".equals(action)) {
-            sendPlainMessage(chatId, "⏳ Tüm illerin menü senkronizasyonu başlatıldı...");
-            mealSyncService.fetchMealsForAllActiveCities();
-            sendPlainMessage(chatId, "✅ Tüm aktif iller güncellendi!");
+            sendPlainMessage(chatId, "⏳ *Tüm aktif illerin menü senkronizasyonu başlatıldı...*\n_Arka planda 4 kaynaktan çapraz doğrulama yapılıyor, tamamlandığında rapor gönderilecek._");
+            java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    MealSyncService.SyncReport report = mealSyncService.fetchMealsForAllActiveCities();
+                    StringBuilder sb = new StringBuilder();
+                    sb.append("✅ *Senkronizasyon Tamamlandı!*\n\n")
+                      .append("• Aktif İl Sayısı: *").append(report.totalCities()).append("*\n")
+                      .append("• Menüsü Bulunan İl: *").append(report.citiesWithMeals()).append("*\n")
+                      .append("• Kaydedilen Öğün: *").append(report.totalMealsSaved()).append("*\n");
+                    if (!report.emptyCities().isEmpty()) {
+                        sb.append("\n⚠️ _Kaynak sitelerde henüz bu ayın menüsü yayınlanmamış iller:_ ")
+                          .append(String.join(", ", report.emptyCities()));
+                    }
+                    sendPlainMessage(chatId, sb.toString());
+                } catch (Exception e) {
+                    logger.error("Toplu senkronizasyon hatası", e);
+                    try {
+                        sendPlainMessage(chatId, "❌ Senkronizasyon sırasında hata oluştu: " + e.getMessage());
+                    } catch (Exception ignored) {}
+                }
+            });
             return;
         }
 
@@ -693,9 +711,22 @@ public class KykMealBot extends TelegramLongPollingBot {
         if (action.startsWith("sync_city_run:")) {
             int plate = Integer.parseInt(action.substring(14));
             String cityName = CityHelper.getCityName(plate);
-            sendPlainMessage(chatId, "⏳ *" + cityName + "* menüsü çekiliyor...");
-            int count = mealSyncService.syncCityMenu(plate, YearMonth.now());
-            sendPlainMessage(chatId, "✅ *" + cityName + "* için *" + count + "* adet öğün başarıyla kaydedildi!");
+            sendPlainMessage(chatId, "⏳ *" + cityName + "* menüsü tüm kaynaklardan taranıyor...");
+            java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    int count = mealSyncService.syncCityMenu(plate, YearMonth.now(TURKEY_ZONE));
+                    if (count > 0) {
+                        sendPlainMessage(chatId, "✅ *" + cityName + "* için *" + count + "* adet öğün başarıyla doğrulandı ve kaydedildi!");
+                    } else {
+                        sendPlainMessage(chatId, "⚠️ *" + cityName + "* için kaynak sitelerin hiçbirinde henüz bu ayın menüsü yayınlanmamış. Siteler yüklediğinde otomatik çekilecektir.");
+                    }
+                } catch (Exception e) {
+                    logger.error("Tek il senkronizasyon hatası: " + cityName, e);
+                    try {
+                        sendPlainMessage(chatId, "❌ *" + cityName + "* çekilirken hata oluştu.");
+                    } catch (Exception ignored) {}
+                }
+            });
             return;
         }
 
