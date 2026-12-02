@@ -23,8 +23,11 @@ import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -36,6 +39,7 @@ public class KykYurtMenuScraperService {
     private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     private static final Locale TR_LOCALE = Locale.forLanguageTag("tr-TR");
     private static final ZoneId TURKEY_ZONE = ZoneId.of("Europe/Istanbul");
+    private static final long CIRCUIT_COOLDOWN_MS = 30 * 60 * 1000L; // 30 dk devre kesici soğuma süresi
 
     // Next.js RSC script içindeki \"item\":{...} nesnesini yakalar (null alanlara ve alan sırasına dayanıklı)
     private static final Pattern NEXT_ITEM_OBJ_PATTERN = Pattern.compile("\\\\\"item\\\\\":(\\{[^}]+\\})");
@@ -47,13 +51,40 @@ public class KykYurtMenuScraperService {
             .connectTimeout(Duration.ofSeconds(10))
             .build();
 
+    // Sunucu IP'si 403/429 engeli alırsa diğer kaynakları geciktirmemek için devre kesici
+    private final AtomicInteger consecutiveBlocks = new AtomicInteger(0);
+    private volatile long circuitOpenUntilMs = 0L;
+
+    public boolean isCircuitOpen() {
+        return System.currentTimeMillis() < circuitOpenUntilMs;
+    }
+
+    private void recordHttpStatus(int status) {
+        if (status == 403 || status == 429 || status == 503) {
+            int count = consecutiveBlocks.incrementAndGet();
+            if (count >= 2 && !isCircuitOpen()) {
+                circuitOpenUntilMs = System.currentTimeMillis() + CIRCUIT_COOLDOWN_MS;
+                logger.info("[kykyurtmenu.com] Erişim engeli algılandı (HTTP {}) — devre kesici 30 dk aktif edildi, diğer açık kaynaklarla kesintisiz devam ediliyor.", status);
+            }
+        } else if (status == 200) {
+            consecutiveBlocks.set(0);
+            circuitOpenUntilMs = 0L;
+        }
+    }
+
+    public List<Meal> scrapeMonthlyMenu(int cityId, YearMonth yearMonth) {
+        return scrapeMonthlyMenu(cityId, yearMonth, Collections.emptySet());
+    }
+
     /**
      * Belirtilen şehir ve ay için kahvaltı ve akşam yemeklerini çeker.
-     * 1) Önce /arsiv/{ay}-{yil} sayfasını dener (geçmiş aylarda tek sayfada tüm ayı döner).
-     * 2) Güncel ayda /arsiv/ sayfası 404 döndüğü için doğrudan tekil gün sayfalarını (?date=YYYY-MM-DD)
-     *    HTTP/2 keep-alive üzerinden tarar ve yayınlanmamış günlere ulaştığında (ardışık 3 boş gün) erken durur.
+     * Eğer devre kesici açıksa 0 ms'de döner; erişilebiliyorsa halihazırda dolu olan öğünleri atlayarak sadece eksikleri tamamlar.
      */
-    public List<Meal> scrapeMonthlyMenu(int cityId, YearMonth yearMonth) {
+    public List<Meal> scrapeMonthlyMenu(int cityId, YearMonth yearMonth, Set<String> alreadyFilledKeys) {
+        if (isCircuitOpen()) {
+            return List.of();
+        }
+
         CityHelper.CityInfo cityInfo = CityHelper.getByPlate(cityId)
                 .orElseThrow(() -> new IllegalArgumentException("Geçersiz plaka kodu: " + cityId));
 
@@ -61,10 +92,16 @@ public class KykYurtMenuScraperService {
         String archiveUrl = String.format("%s/%s/arsiv/%s-%d", BASE_URL, cityInfo.slug(), monthSlug, yearMonth.getYear());
 
         List<Meal> meals = new ArrayList<>();
-        logger.info("[kykyurtmenu.com] Aylık menü çekiliyor: Şehir={}, URL={}", cityInfo.name(), archiveUrl);
 
         try {
             HttpResponse<String> resp = sendBrowserGet(archiveUrl);
+            recordHttpStatus(resp.statusCode());
+            if (isCircuitOpen() || resp.statusCode() == 403) {
+                // İlk 403'te bir kez daha tekil sayfayı yoklayıp yine 403 alırsa devre kesiciyi anında açar
+                scrapeSingleDayMeal(cityId, LocalDate.now(TURKEY_ZONE), 1);
+                return meals;
+            }
+
             if (resp.statusCode() == 200 && resp.body() != null && !resp.body().contains("NEXT_HTTP_ERROR_FALLBACK;404")) {
                 Document doc = Jsoup.parse(resp.body(), archiveUrl);
                 Elements dateLinks = doc.select("a[href*=?date=]");
@@ -93,30 +130,22 @@ public class KykYurtMenuScraperService {
                     logger.info("[kykyurtmenu.com] Arşivden çekilen toplam öğün: {} (Şehir: {})", meals.size(), cityInfo.name());
                     return meals;
                 }
-            } else {
-                logger.info("[kykyurtmenu.com] Arşiv sayfası henüz açık değil (HTTP {}), güncel ay gün taramasına geçiliyor: {}",
-                        resp.statusCode(), cityInfo.name());
             }
         } catch (Exception e) {
             logger.warn("[kykyurtmenu.com] Arşiv sayfası okunamadı ({}): {}", archiveUrl, e.getMessage());
         }
 
-        // Güncel ayda /arsiv/ 404 döndüğü için yayınlanmış günleri tekil detay uçlarından tarar
-        scrapePublishedDaysInMonth(cityInfo, yearMonth, meals);
+        if (!isCircuitOpen()) {
+            scrapePublishedDaysInMonth(cityInfo, yearMonth, alreadyFilledKeys, meals);
+        }
         return meals;
     }
 
-    /**
-     * Güncel ay içerisinde yayınlanmış günleri HTTP/2 üzerinden hızlıca tarar.
-     * Sitede veri olmayan günler ayın 1'ine fallback yaptığı için tarih doğrulamasıyla anında tespit edilir;
-     * ardışık 3 gün veri yoksa kalan günler için gereksiz istek atılmaz.
-     */
-    private void scrapePublishedDaysInMonth(CityHelper.CityInfo cityInfo, YearMonth yearMonth, List<Meal> targetList) {
+    private void scrapePublishedDaysInMonth(CityHelper.CityInfo cityInfo, YearMonth yearMonth,
+                                            Set<String> alreadyFilledKeys, List<Meal> targetList) {
         LocalDate today = LocalDate.now(TURKEY_ZONE);
         LocalDate startDate = yearMonth.atDay(1);
 
-        // Eğer içinde bulunduğumuz aydaysak ve ayın ortasındaysak dün'den itibaren ay sonuna kadar tara
-        // (Geçmiş tekil günler kullanıcı ◀️ tuşuna bastığında ensureMealsForDateAndCity ile anında çekilir)
         if (yearMonth.equals(YearMonth.from(today)) && today.getDayOfMonth() > 2) {
             startDate = today.minusDays(1);
         }
@@ -125,10 +154,20 @@ public class KykYurtMenuScraperService {
         int consecutiveEmptyDays = 0;
 
         for (LocalDate d = startDate; !d.isAfter(endDate); d = d.plusDays(1)) {
-            Meal bf = scrapeSingleDayMeal(cityInfo.plateCode(), d, 0);
-            Meal dn = scrapeSingleDayMeal(cityInfo.plateCode(), d, 1);
+            if (isCircuitOpen()) break;
 
-            boolean foundAny = false;
+            boolean hasBfAlready = alreadyFilledKeys != null && alreadyFilledKeys.contains(d + ":0");
+            boolean hasDnAlready = alreadyFilledKeys != null && alreadyFilledKeys.contains(d + ":1");
+            if (hasBfAlready && hasDnAlready) {
+                consecutiveEmptyDays = 0;
+                continue; // Diğer kaynaklardan bu günün iki öğünü de doluysa boşa HTTP isteği atma
+            }
+
+            Meal bf = hasBfAlready ? null : scrapeSingleDayMeal(cityInfo.plateCode(), d, 0);
+            if (isCircuitOpen()) break;
+            Meal dn = hasDnAlready ? null : scrapeSingleDayMeal(cityInfo.plateCode(), d, 1);
+
+            boolean foundAny = hasBfAlready || hasDnAlready;
             if (MealValidator.isValidMeal(bf)) {
                 targetList.add(bf);
                 foundAny = true;
@@ -155,13 +194,13 @@ public class KykYurtMenuScraperService {
             }
         }
 
-        logger.info("[kykyurtmenu.com] Günlük tarama tamamlandı: {} için {} öğün çekildi.", cityInfo.name(), targetList.size());
+        if (!targetList.isEmpty()) {
+            logger.info("[kykyurtmenu.com] Günlük tarama tamamlandı: {} için {} öğün çekildi.", cityInfo.name(), targetList.size());
+        }
     }
 
-    /**
-     * Belirtilen gün ve öğün için detay sayfasından TAM (kesilmemiş, "/" alternatifli ve gerçek kalorili) menüyü çeker.
-     */
     public Meal scrapeSingleDayMeal(int cityId, LocalDate date, int mealType) {
+        if (isCircuitOpen()) return null;
         CityHelper.CityInfo cityInfo = CityHelper.getByPlate(cityId).orElse(null);
         if (cityInfo == null || date == null) return null;
 
@@ -170,13 +209,13 @@ public class KykYurtMenuScraperService {
 
         try {
             HttpResponse<String> resp = sendBrowserGet(url);
+            recordHttpStatus(resp.statusCode());
             if (resp.statusCode() != 200 || resp.body() == null) {
-                logger.warn("[kykyurtmenu.com] HTTP {} döndü: {}", resp.statusCode(), url);
                 return null;
             }
             return parseMealFromNextJsScript(resp.body(), date, mealType, cityId);
         } catch (Exception e) {
-            logger.warn("[kykyurtmenu.com] Tekil gün detay çekilemedi ({}): {}", url, e.getMessage());
+            logger.debug("[kykyurtmenu.com] Tekil gün detay çekilemedi ({}): {}", url, e.getMessage());
             return null;
         }
     }

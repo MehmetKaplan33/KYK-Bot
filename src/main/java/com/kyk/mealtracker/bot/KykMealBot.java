@@ -1018,6 +1018,8 @@ public class KykMealBot extends TelegramLongPollingBot {
                 • `/sehir_sec [plaka]` : Şehrinizi doğrudan plaka koduyla ayarlayın (Örn: `/sehir_sec 06`)
                 • `/iletisim [mesaj]` : Bot geliştiricilerine öneri veya hata bildirin
                 • `/start` : Ana menüyü ve klavyeyi yeniler
+
+                🌐 _Menü verileri kamuya açık öğrenci platformlarından (kykyemek.com, kykmenu.com.tr, kepce.org, yurtmenu.net) çapraz doğrulanarak derlenmektedir._
                 """;
         if (isAdmin) {
             help += """

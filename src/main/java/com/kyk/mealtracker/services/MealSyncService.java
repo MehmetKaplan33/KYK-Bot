@@ -21,39 +21,62 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+/**
+ * 6 Kaynaklı Akıllı Çapraz Doğrulama ve Boşluk Doldurma (Smart Cascade & Merge) Motoru:
+ *
+ * Katman 1 (Aylık Toplu Çekim - Tek İstek):
+ *   1. kykyemek.com       -> 16 büyük il için 30 günlük tam liste + kalori
+ *   2. kykmenu.com.tr     -> 43 il (Adana dahil) için tek JSON isteğinde aylık liste + kalori
+ *
+ * Katman 2 (Eksik Gün/Öğün Tamamlama & Devre Kesicili Tarama):
+ *   3. kykyurtmenu.com    -> Sadece eksik kalan günleri tarar; 403 alırsa devre kesici (0 ms) ile hiç bekletmez
+ *   4. GitHub JSON CDN    -> Bellekte önbellekli (15 dk) açık arşivden kalan boşlukları doldurur
+ *
+ * Katman 3 (Yakın Günler [Bugün..+3] Hassas Çapraz Doğrulama):
+ *   5. kepce.org REST API -> Şehir/tarih indeks ön filtreli resmi geliştirici API'si
+ *   6. yurtmenu.net       -> Günlük kart doğrulayıcı (ardışık boş günde erken durma optimizasyonlu)
+ */
 @Service
 @RequiredArgsConstructor
 public class MealSyncService {
 
     private static final Logger logger = LoggerFactory.getLogger(MealSyncService.class);
     private static final ZoneId TURKEY_ZONE = ZoneId.of("Europe/Istanbul");
+    private static final long EMPTY_CITY_COOLDOWN_MS = 15 * 60 * 1000L; // Henüz hiçbir kaynakta menüsü olmayan iller için 15 dk bekleme
 
     private final MealService mealService;
     private final KykYemekComScraperService kykYemekComScraper;
+    private final KykMenuComTrScraperService kykMenuComTrScraper;
     private final KykYurtMenuScraperService kykYurtMenuScraper;
+    private final KepceApiScraperService kepceApiScraper;
     private final YurtMenuNetScraperService yurtMenuNetScraper;
     private final KykGitHubApiScraperService kykGitHubApiScraper;
     private final BotUserRepository botUserRepository;
 
-    // Hangi (şehir, tarih) ikilisinin her iki öğünüyle birlikte tam doğrulandığını takip eder
+    // Her iki öğünü (kahvaltı + akşam) tam doğrulanmış (şehir:tarih) anahtarları
     private final Set<String> detailVerifiedDays = ConcurrentHashMap.newKeySet();
+
+    // Hiçbir kaynakta henüz aylık verisi yayınlanmamış (şehir:ay) için son kontrol zamanı (kullanıcı tıklamalarında yavaşlığı önler)
+    private final Map<String, Long> emptyMonthCooldownMap = new ConcurrentHashMap<>();
 
     public record SyncReport(int totalCities, int citiesWithMeals, int totalMealsSaved, List<String> emptyCities) {}
 
     /**
-     * Botta kayıtlı olan ve aktif kullanıcı bulunan tüm şehirler için menüleri çeker.
+     * Botta kayıtlı aktif kullanıcı bulunan tüm şehirler için menüleri senkronize eder.
      */
     public SyncReport fetchMealsForAllActiveCities() {
         YearMonth currentMonth = YearMonth.now(TURKEY_ZONE);
         kykGitHubApiScraper.clearCache();
+        kepceApiScraper.clearCache();
+        emptyMonthCooldownMap.clear();
 
         List<Integer> activeCityIds = botUserRepository.findDistinctCityIds();
         if (activeCityIds.isEmpty()) {
             activeCityIds = new ArrayList<>();
-            activeCityIds.add(1); // Varsayılan Adana
+            activeCityIds.add(1);
         }
 
-        logger.info("Çoklu kaynak şehir menü senkronizasyonu başlatılıyor... Ay: {}, Şehir Sayısı: {}", currentMonth, activeCityIds.size());
+        logger.info("6 kaynaklı akıllı menü senkronizasyonu başlatılıyor... Ay: {}, Aktif Şehir: {}", currentMonth, activeCityIds.size());
 
         int citiesWithMeals = 0;
         int totalSaved = 0;
@@ -68,25 +91,27 @@ public class MealSyncService {
                 emptyCities.add(CityHelper.getCityName(cityId));
             }
             try {
-                Thread.sleep(500);
+                Thread.sleep(300);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
             }
         }
-        logger.info("Tüm aktif şehirlerin çoklu kaynak senkronizasyonu tamamlandı: {}/{} şehir, toplam {} öğün.",
+
+        logger.info("Senkronizasyon tamamlandı: {}/{} şehirde menü bulundu, toplam {} öğün kaydedildi.",
                 citiesWithMeals, activeCityIds.size(), totalSaved);
 
         return new SyncReport(activeCityIds.size(), citiesWithMeals, totalSaved, emptyCities);
     }
 
     /**
-     * Ayın ilk günlerinde henüz menüsü yayınlanmamış aktif şehirleri tespit edip sadece eksikleri tekrar senkronize eder.
+     * Ayın ilk günlerinde henüz menüsü yayınlanmamış aktif şehirleri tespit edip sadece eksikleri yeniden tarar.
      */
     public void syncCitiesMissingTodayMenu() {
         LocalDate today = LocalDate.now(TURKEY_ZONE);
         YearMonth currentMonth = YearMonth.from(today);
         kykGitHubApiScraper.clearCache();
+        kepceApiScraper.clearCache();
 
         List<Integer> activeCityIds = botUserRepository.findDistinctCityIds();
         if (activeCityIds.isEmpty()) {
@@ -98,7 +123,7 @@ public class MealSyncService {
                     .filter(MealValidator::isValidMeal)
                     .toList();
             if (todayMeals.size() < 2) {
-                logger.info("Ay başı eksik menü telafisi: {} (Plaka: {}) için bugünün menüsü eksik ({}/2), yeniden taranıyor...",
+                logger.info("Eksik menü telafisi: {} (Plaka: {}) için bugünün menüsü eksik ({}/2), tüm kaynaklar taranıyor...",
                         CityHelper.getCityName(cityId), cityId, todayMeals.size());
                 syncCityMenu(cityId, currentMonth);
             }
@@ -106,57 +131,82 @@ public class MealSyncService {
     }
 
     /**
-     * Belirli bir şehir için belirtilen ayın menüsünü 4 kaynaktan
-     * (kykyemek.com + kykyurtmenu.com + yurtmenu.net + GitHub JSON CDN)
-     * çekip yemek bazında çapraz doğrulayarak birleştirir ve DB'ye yazar.
+     * Belirli bir şehir ve ay için 6 kaynağı kademeli ve takılmasız şekilde çalıştırır,
+     * bulunan tüm öğünleri yemek bazında (1-4. kap) çapraz doğrulayarak birleştirir ve kaydeder.
      */
     public int syncCityMenu(int cityId, YearMonth yearMonth) {
         String cityName = CityHelper.getCityName(cityId);
-        logger.info("Çoklu kaynak çapraz senkronizasyonu: Şehir: {} (Plaka: {}), Ay: {}", cityName, cityId, yearMonth);
+        String cityMonthKey = cityId + ":" + yearMonth;
+        logger.info("Çoklu kaynak senkronizasyonu: {} (Plaka: {}), Ay: {}", cityName, cityId, yearMonth);
 
-        // Bu şehre ait eski doğrulama önbelleğini temizle ki yeni yüklenen menüler anında çekilebilsin
         String cityPrefix = cityId + ":";
         detailVerifiedDays.removeIf(k -> k.startsWith(cityPrefix));
+        emptyMonthCooldownMap.remove(cityMonthKey);
 
         Map<String, Meal> mergedMap = new LinkedHashMap<>();
 
-        // 1. Kaynak: kykyemek.com (Aylık liste + detaylı kalori/alternatif yemekler)
-        List<Meal> source1Meals = kykYemekComScraper.scrapeMonthlyMenu(cityId, yearMonth);
-        for (Meal m : source1Meals) {
-            if (MealValidator.isValidMeal(m)) {
-                putOrMerge(mergedMap, m);
-            }
+        // 1. AŞAMA: kykyemek.com (Aylık HTML Kartları)
+        List<Meal> s1 = kykYemekComScraper.scrapeMonthlyMenu(cityId, yearMonth);
+        mergeAllValid(mergedMap, s1);
+
+        // 2. AŞAMA: kykmenu.com.tr (Tek istekte aylık açık JSON API - Adana dahil 43 il)
+        List<Meal> s2 = kykMenuComTrScraper.scrapeMonthlyMenu(cityId, yearMonth);
+        mergeAllValid(mergedMap, s2);
+
+        // 3. AŞAMA: kykyurtmenu.com (Sadece eksik kalan günleri tarar; 403 devre kesici açıksa 0 ms'de geçer)
+        int fullMonthMealTarget = yearMonth.lengthOfMonth() * 2;
+        List<Meal> s3 = List.of();
+        if (mergedMap.size() < fullMonthMealTarget && !kykYurtMenuScraper.isCircuitOpen()) {
+            s3 = kykYurtMenuScraper.scrapeMonthlyMenu(cityId, yearMonth, mergedMap.keySet());
+            mergeAllValid(mergedMap, s3);
         }
 
-        // 2. Kaynak: kykyurtmenu.com (Geçmiş ayda /arsiv/, güncel ayda HTTP/2 günlük tam JSON taraması)
-        List<Meal> source2Meals = kykYurtMenuScraper.scrapeMonthlyMenu(cityId, yearMonth);
-        for (Meal m : source2Meals) {
-            if (MealValidator.isValidMeal(m)) {
-                putOrMerge(mergedMap, m);
-            }
-        }
-
-        // 3. Yakın günler (Bugün + 3 gün) için yurtmenu.net ve detay sayfaları üzerinden çapraz doğrulama & zenginleştirme
+        // 4. AŞAMA: Yakın 4 gün (Bugün..+3) için kepce.org + yurtmenu.net çapraz doğrulama ve boşluk doldurma
         LocalDate today = LocalDate.now(TURKEY_ZONE);
+        int yurtMenuEmptyStreak = 0;
+
         for (int i = 0; i <= 3; i++) {
             LocalDate d = today.plusDays(i);
-            if (YearMonth.from(d).equals(yearMonth)) {
-                crossVerifyAndEnrichDate(cityId, d, mergedMap);
-                if (hasBothMealsForDate(mergedMap, d)) {
-                    detailVerifiedDays.add(dayVerifyKey(cityId, d));
+            if (!YearMonth.from(d).equals(yearMonth)) continue;
+
+            // 4a) kepce.org REST API (indeks ön filtreli: veri yoksa 0 ms)
+            List<Meal> kepceMeals = kepceApiScraper.scrapeDayMeals(cityId, d);
+            mergeAllValid(mergedMap, kepceMeals);
+
+            // 4b) yurtmenu.net (üst üste 2 gün "Veri yok" dönerse kalan günler için boşa beklemez)
+            if (yurtMenuEmptyStreak < 2) {
+                List<Meal> ymNetMeals = yurtMenuNetScraper.scrapeDayMeals(cityId, d);
+                if (ymNetMeals.isEmpty()) {
+                    yurtMenuEmptyStreak++;
+                } else {
+                    yurtMenuEmptyStreak = 0;
+                    mergeAllValid(mergedMap, ymNetMeals);
                 }
+            }
+
+            // 4c) kykyurtmenu.com tekil detay (devre kesici kapalıysa ve eksik/kesik veri ihtimali varsa)
+            if (!kykYurtMenuScraper.isCircuitOpen()) {
+                Meal detailBf = kykYurtMenuScraper.scrapeSingleDayMeal(cityId, d, 0);
+                if (MealValidator.isValidMeal(detailBf)) putOrMerge(mergedMap, detailBf);
+
+                Meal detailDn = kykYurtMenuScraper.scrapeSingleDayMeal(cityId, d, 1);
+                if (MealValidator.isValidMeal(detailDn)) putOrMerge(mergedMap, detailDn);
+            }
+
+            if (hasBothMealsForDate(mergedMap, d)) {
+                detailVerifiedDays.add(dayVerifyKey(cityId, d));
             }
         }
 
-        // 4. Yedek Kaynak: GitHub Raw JSON (Eğer ilk 3 kaynakta hala eksik kalan gün/öğün varsa onları kurtarır)
-        List<Meal> source4Meals = kykGitHubApiScraper.scrapeMonthlyMenu(cityId, yearMonth);
-        int rescuedByGithub = 0;
-        for (Meal m : source4Meals) {
+        // 5. AŞAMA: GitHub JSON CDN Arşivi (Bellekten 0 ms'de hala boş kalan gün/öğün varsa kurtarır)
+        List<Meal> s5 = kykGitHubApiScraper.scrapeMonthlyMenu(cityId, yearMonth);
+        int githubRescued = 0;
+        for (Meal m : s5) {
             if (MealValidator.isValidMeal(m)) {
                 String key = mealKey(m.getDate(), m.getMealType());
                 if (!mergedMap.containsKey(key)) {
                     mergedMap.put(key, m);
-                    rescuedByGithub++;
+                    githubRescued++;
                 }
             }
         }
@@ -164,31 +214,48 @@ public class MealSyncService {
         List<Meal> finalMeals = new ArrayList<>(mergedMap.values());
         if (!finalMeals.isEmpty()) {
             mealService.saveAllMeals(finalMeals);
-            logger.info("Başarıyla kaydedildi: {} için {} adet çapraz doğrulanmış öğün (K1: {}, K2: {}, K4-Yedek: {})",
-                    cityName, finalMeals.size(), source1Meals.size(), source2Meals.size(), rescuedByGithub);
+            logger.info("Kaydedildi: {} ({}) -> Toplam {} öğün [kykyemek={}, kykmenuTr={}, kykyurtmenu={}, githubYedek={}]",
+                    cityName, yearMonth, finalMeals.size(), s1.size(), s2.size(), s3.size(), githubRescued);
             return finalMeals.size();
         } else {
-            logger.warn("{} için hiçbir kaynakta ({}) henüz geçerli menü verisi bulunamadı.", cityName, yearMonth);
+            emptyMonthCooldownMap.put(cityMonthKey, System.currentTimeMillis());
+            logger.info("{} ({}) için hiçbir açık kaynakta henüz menü yayınlanmamış (15 dk bekleme önbelleğine alındı).",
+                    cityName, yearMonth);
             return 0;
         }
     }
 
     /**
-     * Kullanıcının istediği tarih ve şehir için veritabanındaki veriyi kontrol eder;
-     * eğer o gün henüz tam doğrulanmadıysa veya eksik öğün varsa tüm kaynaklardan karşılaştırıp tamamlar.
+     * Kullanıcı tek bir günü (Bugün, Yarın, ◀️ Önceki Gün / Sonraki Gün ▶️) görüntülediğinde çalışır.
+     * Veritabanında eksik öğün varsa diğer kaynaklardan anında tamamlar; hiçbir sitede yayınlanmamış illerde
+     * 15 dakikalık soğuma önbelleği sayesinde kullanıcıyı her tıklamada bekletmez.
      */
     public List<Meal> ensureMealsForDateAndCity(LocalDate date, int cityId) {
         YearMonth ym = YearMonth.from(date);
+        String cityMonthKey = cityId + ":" + ym;
+
         List<Meal> monthMeals = mealService.getMealsByDateRangeAndCity(ym.atDay(1), ym.atEndOfMonth(), cityId);
         if (monthMeals.isEmpty()) {
-            syncCityMenu(cityId, ym);
+            Long lastEmptyAttempt = emptyMonthCooldownMap.get(cityMonthKey);
+            boolean onCooldown = lastEmptyAttempt != null
+                    && (System.currentTimeMillis() - lastEmptyAttempt) < EMPTY_CITY_COOLDOWN_MS;
+            if (!onCooldown) {
+                syncCityMenu(cityId, ym);
+            }
         }
 
         List<Meal> existing = mealService.getMealsByDateAndCity(date, cityId);
         String vKey = dayVerifyKey(cityId, date);
 
-        // Sadece bu gün daha önce doğrulandıysa VE her 2 öğün de eksiksiz mevcutsa doğrudan dön
+        // Eğer bu gün daha önce tam doğrulandıysa ve her 2 öğün de mevcutsa anında dön
         if (detailVerifiedDays.contains(vKey) && existing.size() >= 2) {
+            return existing;
+        }
+
+        // Eğer tüm ay hiçbir kaynakta yoksa ve soğuma süresindeysek tekil sorgularla da kullanıcıyı bekletme
+        Long lastEmptyAttempt = emptyMonthCooldownMap.get(cityMonthKey);
+        if (existing.isEmpty() && lastEmptyAttempt != null
+                && (System.currentTimeMillis() - lastEmptyAttempt) < EMPTY_CITY_COOLDOWN_MS) {
             return existing;
         }
 
@@ -199,10 +266,8 @@ public class MealSyncService {
             }
         }
 
-        // Tekil detay kaynaklardan (yurtmenu.net + kykyurtmenu.com + GitHub JSON) çapraz doğrula ve birleştir
-        crossVerifyAndEnrichDate(cityId, date, dayMap);
+        crossVerifySingleDate(cityId, date, dayMap);
 
-        // Yalnızca her iki öğün de (kahvaltı + akşam) bulunduysa önbelleğe alındı olarak işaretle!
         if (hasBothMealsForDate(dayMap, date)) {
             detailVerifiedDays.add(vKey);
         }
@@ -216,33 +281,44 @@ public class MealSyncService {
         return existing;
     }
 
-    private void crossVerifyAndEnrichDate(int cityId, LocalDate date, Map<String, Meal> targetMap) {
-        // A) yurtmenu.net üzerinden o günün kahvaltı ve akşam yemeğini çekip karşılaştır
+    private void crossVerifySingleDate(int cityId, LocalDate date, Map<String, Meal> targetMap) {
+        // 1) kykmenu.com.tr günlük JSON API (eksik öğün varsa veya zenginleştirme için)
+        List<Meal> kykMenuTrMeals = kykMenuComTrScraper.scrapeDayMeals(cityId, date);
+        mergeAllValid(targetMap, kykMenuTrMeals);
+
+        // 2) kepce.org REST API (ön filtreli)
+        List<Meal> kepceMeals = kepceApiScraper.scrapeDayMeals(cityId, date);
+        mergeAllValid(targetMap, kepceMeals);
+
+        // 3) yurtmenu.net
         List<Meal> ymNetMeals = yurtMenuNetScraper.scrapeDayMeals(cityId, date);
-        for (Meal m : ymNetMeals) {
-            if (MealValidator.isValidMeal(m)) {
-                putOrMerge(targetMap, m);
-            }
+        mergeAllValid(targetMap, ymNetMeals);
+
+        // 4) kykyurtmenu.com (yalnızca devre kesici kapalıysa)
+        if (!kykYurtMenuScraper.isCircuitOpen()) {
+            Meal detailBf = kykYurtMenuScraper.scrapeSingleDayMeal(cityId, date, 0);
+            if (MealValidator.isValidMeal(detailBf)) putOrMerge(targetMap, detailBf);
+
+            Meal detailDn = kykYurtMenuScraper.scrapeSingleDayMeal(cityId, date, 1);
+            if (MealValidator.isValidMeal(detailDn)) putOrMerge(targetMap, detailDn);
         }
 
-        // B) kykyurtmenu.com tekil gün detay sayfasındaki tam JSON ("/" ile kesilmemiş tam isimler ve gerçek kaloriler)
-        Meal detailBf = kykYurtMenuScraper.scrapeSingleDayMeal(cityId, date, 0);
-        if (MealValidator.isValidMeal(detailBf)) {
-            putOrMerge(targetMap, detailBf);
-        }
-
-        Meal detailDn = kykYurtMenuScraper.scrapeSingleDayMeal(cityId, date, 1);
-        if (MealValidator.isValidMeal(detailDn)) {
-            putOrMerge(targetMap, detailDn);
-        }
-
-        // C) Hala eksik öğün varsa GitHub Raw JSON yedeğinden tamamla
+        // 5) Hala eksik öğün kaldıysa GitHub JSON yedeğine bak
         if (!hasBothMealsForDate(targetMap, date)) {
             List<Meal> ghMeals = kykGitHubApiScraper.scrapeDayMeals(cityId, date);
             for (Meal m : ghMeals) {
                 if (MealValidator.isValidMeal(m)) {
                     targetMap.putIfAbsent(mealKey(m.getDate(), m.getMealType()), m);
                 }
+            }
+        }
+    }
+
+    private void mergeAllValid(Map<String, Meal> map, List<Meal> candidates) {
+        if (candidates == null || candidates.isEmpty()) return;
+        for (Meal m : candidates) {
+            if (MealValidator.isValidMeal(m)) {
+                putOrMerge(map, m);
             }
         }
     }
@@ -262,8 +338,8 @@ public class MealSyncService {
     }
 
     /**
-     * İki farklı kaynaktan gelen aynı gün ve öğüne ait menüyü YEMEK BAZINDA (first, second, third, fourth)
-     * karşılaştırır; kesik kalmış ("Meyveli" gibi) veya alternatifleri eksik isimleri tam olanla tamamlar.
+     * İki farklı kaynaktan gelen aynı gün ve öğüne ait menüyü YEMEK BAZINDA (1., 2., 3., 4. kap) karşılaştırır;
+     * eksik kalan kabı veya alternatifleri ("/" ile ayrılmış) daha zengin olan kaynakla tamamlar.
      */
     private Meal mergeTwoMeals(Meal a, Meal b) {
         String first = pickBetterDishName(a.getFirst(), b.getFirst());
@@ -311,14 +387,24 @@ public class MealSyncService {
         if (cleanA.isEmpty()) return cleanB.isEmpty() ? null : cleanB;
         if (cleanB.isEmpty()) return cleanA;
 
-        boolean aHasSlash = cleanA.contains("/");
-        boolean bHasSlash = cleanB.contains("/");
+        int slashCountA = countChar(cleanA, '/');
+        int slashCountB = countChar(cleanB, '/');
 
-        if (bHasSlash && !aHasSlash) return cleanB;
-        if (aHasSlash && !bHasSlash) return cleanA;
+        // Daha fazla alternatif yemek ("/" ile ayrılmış) barındıran ismi tercih et
+        if (slashCountB > slashCountA) return cleanB;
+        if (slashCountA > slashCountB) return cleanA;
 
+        // Eşit alternatif sayısında daha açıklayıcı/tam olanı seç
         if (cleanB.length() > cleanA.length()) return cleanB;
         return cleanA;
+    }
+
+    private int countChar(String s, char ch) {
+        int count = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == ch) count++;
+        }
+        return count;
     }
 
     private String pickBetterCalorieStr(String calA, String calB, String dishName) {
